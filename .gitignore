@@ -1,0 +1,187 @@
+# =============================================================================
+# HackRF Waterfall - .gitignore
+# CMake Project for macOS/Linux with OpenGL, HackRF, FFTW3
+# =============================================================================
+
+# -----------------------------------------------------------------------------
+# Build directories
+# -----------------------------------------------------------------------------
+build/
+Build/
+BUILD/
+cmake-build-*/
+out/
+bin/
+obj/
+*.o
+*.a
+*.so
+*.dylib
+*.dll
+*.lib
+*.exe
+*.app
+
+# -----------------------------------------------------------------------------
+# CMake generated files
+# -----------------------------------------------------------------------------
+CMakeCache.txt
+CMakeFiles/
+cmake_install.cmake
+Makefile
+compile_commands.json
+*.cmake
+CPackConfig.cmake
+CPackSourceConfig.cmake
+DartConfiguration.tcl
+Testing/
+
+# -----------------------------------------------------------------------------
+# Compiled binaries and intermediates
+# -----------------------------------------------------------------------------
+*.out
+*.bin
+*.elf
+*.hex
+*.map
+*.lst
+*.s
+*.i
+*.ii
+
+# -----------------------------------------------------------------------------
+# macOS specific
+# -----------------------------------------------------------------------------
+.DS_Store
+.AppleDouble
+.LSOverride
+._*
+.fseventsd
+.Spotlight-V100
+.TemporaryItems
+.Trashes
+.VolumeIcon.icns
+.com.apple.timemachine.donotpresent
+*.dmg
+*.pkg
+
+# -----------------------------------------------------------------------------
+# Xcode / IDE files
+# -----------------------------------------------------------------------------
+*.xcodeproj/
+*.xcworkspace/
+*.pbxuser
+*.mode1v3
+*.mode2v3
+*.perspectivev3
+*.xcuserstate
+project.xcworkspace/
+*.swp
+*.swo
+*~
+
+# -----------------------------------------------------------------------------
+# VSCode / Editor files
+# -----------------------------------------------------------------------------
+.vscode/
+.idea/
+*.sublime-project
+*.sublime-workspace
+*.code-workspace
+
+# -----------------------------------------------------------------------------
+# Debug and log files
+# -----------------------------------------------------------------------------
+*.log
+*.dump
+*.stackdump
+gmon.out
+*.gcda
+*.gcno
+*.gcov
+*.profraw
+*.profdata
+*.lcov
+
+# -----------------------------------------------------------------------------
+# Dependency manager / package files
+# -----------------------------------------------------------------------------
+vcpkg/
+conanfile.txt
+conanfile.py
+conan.lock
+buildinfo/
+
+# -----------------------------------------------------------------------------
+# Python / Virtual environments (if used for tooling)
+# -----------------------------------------------------------------------------
+__pycache__/
+*.py[cod]
+*$py.class
+venv/
+env/
+.venv/
+.pytest_cache/
+.mypy_cache/
+
+# -----------------------------------------------------------------------------
+# Documentation generated files
+# -----------------------------------------------------------------------------
+docs/_build/
+*.pdf
+*.aux
+*.toc
+*.idx
+*.ind
+*.ilg
+*.log
+
+# -----------------------------------------------------------------------------
+# Temporary and backup files
+# -----------------------------------------------------------------------------
+*.tmp
+*.temp
+*.bak
+*.backup
+*.swp
+*.swo
+*~
+\#*\#
+.*.swp
+
+# -----------------------------------------------------------------------------
+# Sensitive / local configuration
+# -----------------------------------------------------------------------------
+*.local
+*.local.*
+*.env
+.env.*
+!env.example
+config.local.h
+secrets/
+keys/
+*.key
+*.pem
+*.crt
+
+# -----------------------------------------------------------------------------
+# HackRF specific runtime files
+# -----------------------------------------------------------------------------
+*.iq
+*.cfile
+*.cs16
+*.cu8
+recordings/
+captures/
+*.raw
+
+# -----------------------------------------------------------------------------
+# Keep the essentials that SHOULD be committed
+# -----------------------------------------------------------------------------
+# !.gitignore
+# !CMakeLists.txt
+# !README.md
+# !src/
+# !include/
+# !viridis.h
+# !build.sh
