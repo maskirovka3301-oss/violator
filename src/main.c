@@ -1,14 +1,18 @@
-// Add at very top of file, BEFORE any includes
-#define GL_SILENCE_DEPRECATION
+// NOTE: GL_SILENCE_DEPRECATION is defined in CMakeLists.txt
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
 #include <time.h>
-#include <unistd.h>  // For usleep() on macOS/Linux
+#include <unistd.h>
+#include <pthread.h>
 
-// Portable OpenGL/GLUT includes for macOS and Linux
+#ifdef __APPLE__
+    #include <AudioToolbox/AudioToolbox.h>
+    #include <CoreFoundation/CoreFoundation.h>
+#endif
+
 #ifdef __APPLE__
     #include <OpenGL/gl.h>
     #include <OpenGL/glu.h>
@@ -27,12 +31,22 @@
 #define SAMPLE_RATE 16000000
 #define WATERFALL_HEIGHT 512
 #define WATERFALL_WIDTH (FFT_SIZE / 2)
-#define BLOCK_SIZE_HZ 200000  // 200 KHz blocks
+#define BLOCK_SIZE_HZ 200000
 #define PULSE_MIN_WIDTH_HZ 100000
 #define PULSE_MAX_WIDTH_HZ 300000
 #define PULSE_DETECTION_FRAMES 32
 #define PULSE_DUTY_CYCLE_MIN 0.1f
 #define PULSE_DUTY_CYCLE_MAX 0.9f
+#define AUTO_SCAN_INTERVAL_MS 2000
+#define RECORDING_DURATION_SEC 6
+#define RECORDING_BUFFER_SIZE (SAMPLE_RATE * 2 * RECORDING_DURATION_SEC)
+#define BEEP_DURATION_MS 200
+
+// Calibration constants - OPTIMIZED for waterfall visibility
+#define NOISE_FLOOR_MARGIN_DB 8.0f
+#define SIGNAL_HEADROOM_DB 50.0f
+#define DETECTION_THRESHOLD_DB 12.0f
+#define CALIBRATION_SAMPLES_PER_BLOCK 100
 
 // LTE Channel Definitions - UK/NL Uplink Frequencies (FDD)
 typedef struct {
@@ -90,6 +104,10 @@ typedef struct {
     float duty_cycle;
     int pulse_count;
     time_t last_detection;
+    float noise_floor_db;
+    float calibrated_noise_floor;
+    int noise_floor_samples;
+    int is_calibrated;
 } SpectrumBlock;
 
 // Pulse detection history
@@ -100,14 +118,34 @@ typedef struct {
     float baseline_power;
 } PulseDetector;
 
-// Calibration data structure
+// Global calibration data
 typedef struct {
-    float avg_power_db;
-    float peak_power_db;
-    float noise_floor_db;
+    float global_noise_floor_db;
+    float global_peak_db;
+    float global_avg_db;
+    float display_db_min;
+    float display_db_max;
+    float detection_threshold_db;
     int samples_collected;
     int calibrated;
-} CalibrationData;
+    float band_noise_floor[NUM_LTE_CHANNELS];
+} GlobalCalibration;
+
+// Recording buffer structure
+typedef struct {
+    int8_t *buffer;
+    size_t size;
+    size_t write_pos;
+    int is_recording;
+    int pulse_active;
+    uint64_t capture_frequency;
+    time_t capture_start_time;
+    time_t pulse_start_time;
+    time_t pulse_end_time;
+    int detection_marker_row;
+    char saved_filename[512];
+    int file_saved;
+} RecordingBuffer;
 
 // Global variables
 static float waterfall_data[WATERFALL_HEIGHT][WATERFALL_WIDTH];
@@ -123,11 +161,8 @@ static float fft_magnitude[FFT_SIZE / 2];
 static float db_min = -100.0f;
 static float db_max = -20.0f;
 static uint64_t current_frequency = 1747500000ULL;
-static uint64_t manual_frequency = 1747500000ULL;  // For manual F/D tuning
-static CalibrationData calibration = {0};
-static CalibrationData lte_calibration[NUM_LTE_CHANNELS] = {0};
-
-// Spectrum scanning
+static uint64_t manual_frequency = 1747500000ULL;
+static GlobalCalibration calibration = {0};
 static SpectrumBlock *spectrum_blocks = NULL;
 static int total_blocks = 0;
 static int current_block_idx = -1;
@@ -137,6 +172,21 @@ static int scan_cycle_complete = 0;
 static PulseDetector pulse_detector = {0};
 static int pulse_detection_mode = 0;
 static int detected_pulses_count = 0;
+static int pulse_currently_detected = 0;
+
+// Auto-scan timing
+static uint64_t last_hop_time_ms = 0;
+
+// Recording buffer
+static RecordingBuffer rec_buffer = {0};
+static pthread_mutex_t rec_mutex = PTHREAD_MUTEX_INITIALIZER;
+
+// Get current time in milliseconds
+uint64_t get_time_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)(ts.tv_sec * 1000 + ts.tv_nsec / 1000000);
+}
 
 // Fisher-Yates shuffle
 void shuffle_blocks(int *indices, int n) {
@@ -146,6 +196,171 @@ void shuffle_blocks(int *indices, int n) {
         indices[i] = indices[j];
         indices[j] = temp;
     }
+}
+
+// Calculate RMS noise floor from FFT magnitudes
+float calculate_rms_noise_floor(float *magnitudes, int num_bins, float threshold_percentile) {
+    float sorted[num_bins];
+    memcpy(sorted, magnitudes, num_bins * sizeof(float));
+    
+    int sort_count = (int)(num_bins * threshold_percentile);
+    for (int i = 0; i < sort_count; i++) {
+        for (int j = 0; j < num_bins - 1 - i; j++) {
+            if (sorted[j] > sorted[j + 1]) {
+                float temp = sorted[j];
+                sorted[j] = sorted[j + 1];
+                sorted[j + 1] = temp;
+            }
+        }
+    }
+    
+    float sum_sq = 0.0f;
+    for (int i = 0; i < sort_count; i++) {
+        sum_sq += sorted[i] * sorted[i];
+    }
+    
+    return sqrtf(sum_sq / (float)sort_count);
+}
+
+// Play beep on macOS
+void play_detection_beep(void) {
+    #ifdef __APPLE__
+    SystemSoundID soundID = 0;
+    CFURLRef soundURL = CFURLCreateWithString(kCFAllocatorDefault, 
+                                              CFSTR("file:///System/Library/Sounds/Glass.aif"), 
+                                              NULL);
+    if (soundURL != NULL) {
+        OSStatus status = AudioServicesCreateSystemSoundID(soundURL, &soundID);
+        if (status == kAudioServicesNoError && soundID != 0) {
+            AudioServicesPlaySystemSound(soundID);
+            usleep(BEEP_DURATION_MS * 1000);
+            AudioServicesDisposeSystemSoundID(soundID);
+        }
+        CFRelease(soundURL);
+    } else {
+        printf("\a");
+        fflush(stdout);
+    }
+    #else
+    printf("\a");
+    fflush(stdout);
+    #endif
+}
+
+// Save IQ recording to file
+int save_iq_recording(void) {
+    if (rec_buffer.buffer == NULL) {
+        fprintf(stderr, "   ⚠️  No recording buffer available\n");
+        return -1;
+    }
+    
+    pthread_mutex_lock(&rec_mutex);
+    
+    if (rec_buffer.file_saved) {
+        pthread_mutex_unlock(&rec_mutex);
+        return 0;
+    }
+    
+    char filename[512];
+    snprintf(filename, sizeof(filename), 
+             "pulse_detection_%llu_%ld_block%d.raw",
+             (unsigned long long)(rec_buffer.capture_frequency / 1000000ULL),
+             (long)rec_buffer.pulse_start_time,
+             current_block_idx + 1);
+    
+    strncpy(rec_buffer.saved_filename, filename, sizeof(rec_buffer.saved_filename) - 1);
+    
+    FILE *fp = fopen(filename, "wb");
+    if (fp == NULL) {
+        pthread_mutex_unlock(&rec_mutex);
+        fprintf(stderr, "   ❌ Failed to open file: %s\n", filename);
+        return -1;
+    }
+    
+    char header[256];
+    snprintf(header, sizeof(header), 
+             "# HackRF Pulse Detection Recording\n"
+             "# Frequency: %llu Hz\n"
+             "# Sample Rate: %d S/s\n"
+             "# Format: CS8 (Signed 8-bit IQ)\n"
+             "# Noise Floor: %.2f dB\n"
+             "# Detection Threshold: %.2f dB\n"
+             "# Pulse Start: %ld\n"
+             "# Pulse End: %ld\n",
+             (unsigned long long)rec_buffer.capture_frequency,
+             SAMPLE_RATE,
+             calibration.global_noise_floor_db,
+             calibration.detection_threshold_db,
+             (long)rec_buffer.pulse_start_time,
+             (long)rec_buffer.pulse_end_time);
+    
+    fwrite(header, 1, strlen(header), fp);
+    
+    if (rec_buffer.is_recording && rec_buffer.write_pos > 0) {
+        fwrite(rec_buffer.buffer, 1, rec_buffer.write_pos, fp);
+    }
+    
+    fclose(fp);
+    rec_buffer.file_saved = 1;
+    
+    pthread_mutex_unlock(&rec_mutex);
+    
+    printf("   💾 Saved: %s (%.1f MB)\n", filename, (double)rec_buffer.write_pos / (1024.0 * 1024.0));
+    return 0;
+}
+
+// Mark detection row in waterfall
+void mark_detection_in_waterfall(int row) {
+    for (int col = 0; col < WATERFALL_WIDTH; col++) {
+        waterfall_data[row][col] = 1.0f;
+    }
+}
+
+// Initialize recording buffer
+int init_recording_buffer(void) {
+    rec_buffer.buffer = (int8_t *)malloc(RECORDING_BUFFER_SIZE);
+    if (rec_buffer.buffer == NULL) {
+        fprintf(stderr, "Failed to allocate recording buffer (%.1f MB)\n", 
+                (double)RECORDING_BUFFER_SIZE / (1024.0 * 1024.0));
+        return -1;
+    }
+    
+    rec_buffer.size = RECORDING_BUFFER_SIZE;
+    rec_buffer.write_pos = 0;
+    rec_buffer.is_recording = 0;
+    rec_buffer.pulse_active = 0;
+    rec_buffer.capture_frequency = current_frequency;
+    rec_buffer.capture_start_time = time(NULL);
+    rec_buffer.pulse_start_time = 0;
+    rec_buffer.pulse_end_time = 0;
+    rec_buffer.detection_marker_row = -1;
+    rec_buffer.saved_filename[0] = '\0';
+    rec_buffer.file_saved = 0;
+    
+    printf("✅ Recording buffer initialized (%.1f MB, %d seconds)\n", 
+           (double)RECORDING_BUFFER_SIZE / (1024.0 * 1024.0), RECORDING_DURATION_SEC);
+    return 0;
+}
+
+// Add IQ samples to recording buffer
+void record_iq_samples(int8_t *samples, size_t num_bytes) {
+    pthread_mutex_lock(&rec_mutex);
+    
+    if (!rec_buffer.is_recording) {
+        rec_buffer.is_recording = 1;
+        rec_buffer.write_pos = 0;
+        rec_buffer.capture_frequency = current_frequency;
+        rec_buffer.capture_start_time = time(NULL);
+    }
+    
+    for (size_t i = 0; i < num_bytes; i++) {
+        if (rec_buffer.write_pos < rec_buffer.size) {
+            rec_buffer.buffer[rec_buffer.write_pos] = samples[i];
+            rec_buffer.write_pos++;
+        }
+    }
+    
+    pthread_mutex_unlock(&rec_mutex);
 }
 
 // Initialize spectrum blocks
@@ -180,6 +395,10 @@ int init_spectrum_blocks(void) {
             spectrum_blocks[block_idx].duty_cycle = 0.0f;
             spectrum_blocks[block_idx].pulse_count = 0;
             spectrum_blocks[block_idx].last_detection = 0;
+            spectrum_blocks[block_idx].noise_floor_db = -100.0f;
+            spectrum_blocks[block_idx].calibrated_noise_floor = 0.0f;
+            spectrum_blocks[block_idx].noise_floor_samples = 0;
+            spectrum_blocks[block_idx].is_calibrated = 0;
             block_idx++;
             freq += BLOCK_SIZE_HZ;
         }
@@ -189,7 +408,7 @@ int init_spectrum_blocks(void) {
     return 0;
 }
 
-// Get next unscanned block (random, no repeats)
+// Get next unscanned block
 int get_next_block(void) {
     int all_scanned = 1;
     for (int i = 0; i < total_blocks; i++) {
@@ -205,6 +424,7 @@ int get_next_block(void) {
             spectrum_blocks[i].scanned = 0;
         }
         scan_cycle_complete = 1;
+        detected_pulses_count = 0;
     }
     
     int unscanned[total_blocks];
@@ -226,34 +446,79 @@ int get_next_block(void) {
     return current_block_idx;
 }
 
-// Tune to block frequency - FIXED: proper uint64_t format specifiers
+// Update per-block noise floor calibration
+void update_block_noise_floor(int block_idx, float noise_floor_db) {
+    if (block_idx < 0 || block_idx >= total_blocks) return;
+    
+    SpectrumBlock *block = &spectrum_blocks[block_idx];
+    
+    if (block->noise_floor_samples == 0) {
+        block->calibrated_noise_floor = noise_floor_db;
+    } else {
+        float alpha = 0.3f;
+        block->calibrated_noise_floor = (1.0f - alpha) * block->calibrated_noise_floor + 
+                                        alpha * noise_floor_db;
+    }
+    
+    block->noise_floor_db = block->calibrated_noise_floor;
+    block->noise_floor_samples++;
+    block->is_calibrated = 1;
+    
+    if (block->calibrated_noise_floor < calibration.global_noise_floor_db) {
+        calibration.global_noise_floor_db = block->calibrated_noise_floor;
+        db_min = calibration.global_noise_floor_db - NOISE_FLOOR_MARGIN_DB;
+        db_max = calibration.global_noise_floor_db + SIGNAL_HEADROOM_DB;
+        calibration.detection_threshold_db = calibration.global_noise_floor_db + DETECTION_THRESHOLD_DB;
+    }
+}
+
+// Tune to block frequency
 int tune_to_block(int block_idx) {
-    if (!hackrf_connected || device == NULL) {
+    if (!hackrf_connected || device == NULL || block_idx < 0 || block_idx >= total_blocks) {
         return -1;
     }
     
     SpectrumBlock *block = &spectrum_blocks[block_idx];
     
+    printf("   🔄 Hopping to %llu MHz (Block %d/%d, Band %d)...\n", 
+           (unsigned long long)(block->center_freq / 1000000ULL), 
+           block_idx + 1, total_blocks, 
+           lte_channels[block->channel_idx].channel);
+    fflush(stdout);
+    
     int result = hackrf_set_freq(device, block->center_freq);
     if (result != HACKRF_SUCCESS) {
-        // FIXED: %llu for uint64_t
-        printf("   ⚠️  Failed to tune to %llu MHz: %s\n", 
-               (unsigned long long)(block->center_freq / 1000000ULL), 
-               hackrf_error_name(result));
+        printf("   ⚠️  Failed to tune: %s\n", hackrf_error_name(result));
         return -1;
     }
     
     current_frequency = block->center_freq;
+    
     memset(waterfall_data, 0, sizeof(waterfall_data));
     waterfall_row = 0;
-    memset(&pulse_detector, 0, sizeof(PulseDetector));
-    pulse_detector.baseline_power = calibration.avg_power_db;
     
-    // FIXED: %llu for uint64_t
-    printf("   📡 Tuned to %llu MHz (Block %d/%d, Band %d)\n", 
-           (unsigned long long)(block->center_freq / 1000000ULL), 
-           block_idx + 1, total_blocks, 
-           lte_channels[block->channel_idx].channel);
+    memset(&pulse_detector, 0, sizeof(PulseDetector));
+    
+    if (block->is_calibrated) {
+        pulse_detector.baseline_power = block->calibrated_noise_floor;
+        printf("   📊 Using calibrated noise floor: %.2f dB\n", block->calibrated_noise_floor);
+    } else {
+        pulse_detector.baseline_power = calibration.global_noise_floor_db;
+    }
+    
+    pthread_mutex_lock(&rec_mutex);
+    rec_buffer.write_pos = 0;
+    rec_buffer.capture_frequency = current_frequency;
+    rec_buffer.capture_start_time = time(NULL);
+    rec_buffer.pulse_active = 0;
+    rec_buffer.detection_marker_row = -1;
+    rec_buffer.file_saved = 0;
+    rec_buffer.saved_filename[0] = '\0';
+    pthread_mutex_unlock(&rec_mutex);
+    
+    pulse_currently_detected = 0;
+    
+    last_hop_time_ms = get_time_ms();
     
     return 0;
 }
@@ -264,7 +529,14 @@ void analyze_for_pulses(void) {
     
     float frame_power = 0.0f;
     int signal_bins = 0;
-    float threshold = calibration.noise_floor_db + 10.0f;
+    
+    float current_noise_floor = calibration.global_noise_floor_db;
+    if (current_block_idx >= 0 && current_block_idx < total_blocks && 
+        spectrum_blocks[current_block_idx].is_calibrated) {
+        current_noise_floor = spectrum_blocks[current_block_idx].calibrated_noise_floor;
+    }
+    
+    float threshold = current_noise_floor + DETECTION_THRESHOLD_DB;
     
     for (int i = 0; i < FFT_SIZE / 2; i++) {
         if (fft_magnitude[i] > threshold) {
@@ -276,13 +548,12 @@ void analyze_for_pulses(void) {
     if (signal_bins > 0) {
         frame_power /= (float)signal_bins;
     } else {
-        frame_power = calibration.noise_floor_db;
+        frame_power = current_noise_floor;
     }
     
     pulse_detector.power_history[pulse_detector.frame_index] = frame_power;
     pulse_detector.frame_index = (pulse_detector.frame_index + 1) % PULSE_DETECTION_FRAMES;
     
-    // Calculate variance
     float mean = 0.0f;
     for (int i = 0; i < PULSE_DETECTION_FRAMES; i++) {
         mean += pulse_detector.power_history[i];
@@ -296,7 +567,6 @@ void analyze_for_pulses(void) {
     }
     variance /= (float)PULSE_DETECTION_FRAMES;
     
-    // Calculate duty cycle
     int above_threshold = 0;
     for (int i = 0; i < PULSE_DETECTION_FRAMES; i++) {
         if (pulse_detector.power_history[i] > threshold) {
@@ -310,6 +580,12 @@ void analyze_for_pulses(void) {
         block->variance = variance;
         block->duty_cycle = duty_cycle;
         block->avg_power_db = mean;
+        
+        float rms_noise = calculate_rms_noise_floor(fft_magnitude, FFT_SIZE / 2, 0.1f);
+        update_block_noise_floor(current_block_idx, rms_noise);
+        
+        int pulse_detected_now = 0;
+        float signal_width_hz = 0.0f;
         
         if (variance > 100.0f && duty_cycle >= PULSE_DUTY_CYCLE_MIN && 
             duty_cycle <= PULSE_DUTY_CYCLE_MAX) {
@@ -326,50 +602,85 @@ void analyze_for_pulses(void) {
             }
             
             float bin_width = (float)SAMPLE_RATE / (float)FFT_SIZE;
-            float signal_width_hz = (float)max_width * bin_width;
+            signal_width_hz = (float)max_width * bin_width;
             
             if (signal_width_hz >= (float)PULSE_MIN_WIDTH_HZ && 
                 signal_width_hz <= (float)PULSE_MAX_WIDTH_HZ) {
-                
-                if (!block->pulse_detected) {
-                    block->pulse_detected = 1;
-                    block->pulse_count++;
-                    block->last_detection = time(NULL);
-                    detected_pulses_count++;
-                    
-                    printf("\n🎯 PULSE DETECTED!\n");
-                    printf("   Frequency: %llu MHz\n", 
-                           (unsigned long long)(block->center_freq / 1000000ULL));
-                    printf("   Band: %d\n", lte_channels[block->channel_idx].channel);
-                    printf("   Width: %.1f KHz\n", signal_width_hz / 1000.0f);
-                    printf("   Duty Cycle: %.1f%%\n", duty_cycle * 100.0f);
-                    printf("   Variance: %.2f\n", variance);
-                    printf("   Total Detections: %d\n", detected_pulses_count);
-                }
+                pulse_detected_now = 1;
             }
+        }
+        
+        if (pulse_detected_now && !pulse_currently_detected) {
+            pulse_currently_detected = 1;
+            block->pulse_detected = 1;
+            block->pulse_count++;
+            block->last_detection = time(NULL);
+            detected_pulses_count++;
+            
+            int detection_row = waterfall_row;
+            mark_detection_in_waterfall(detection_row);
+            
+            pthread_mutex_lock(&rec_mutex);
+            rec_buffer.pulse_active = 1;
+            rec_buffer.pulse_start_time = time(NULL);
+            rec_buffer.detection_marker_row = detection_row;
+            rec_buffer.file_saved = 0;
+            pthread_mutex_unlock(&rec_mutex);
+            
+            play_detection_beep();
+            
+            printf("\n🎯 PULSE DETECTED!\n");
+            printf("   Frequency: %llu MHz\n", 
+                   (unsigned long long)(block->center_freq / 1000000ULL));
+            printf("   Band: %d\n", lte_channels[block->channel_idx].channel);
+            printf("   Width: %.1f KHz\n", signal_width_hz / 1000.0f);
+            printf("   Duty Cycle: %.1f%%\n", duty_cycle * 100.0f);
+            printf("   Variance: %.2f\n", variance);
+            printf("   Noise Floor: %.2f dB (calibrated)\n", current_noise_floor);
+            printf("   Detection Threshold: %.2f dB\n", threshold);
+            printf("   Total Detections: %d\n", detected_pulses_count);
+            printf("   📼 Recording started...\n");
+        }
+        else if (!pulse_detected_now && pulse_currently_detected) {
+            pulse_currently_detected = 0;
+            
+            pthread_mutex_lock(&rec_mutex);
+            rec_buffer.pulse_active = 0;
+            rec_buffer.pulse_end_time = time(NULL);
+            pthread_mutex_unlock(&rec_mutex);
+            
+            printf("   ⏹️  Pulse ended - Saving recording...\n");
+            save_iq_recording();
         }
     }
 }
 
-// Collect samples for calibration - FIXED: usleep and RAND_MAX
-int collect_calibration_samples(int num_samples, float *avg_power, float *peak_power, float *noise_floor) {
+// Collect samples for calibration
+int collect_calibration_samples(int num_samples, float *avg_power, float *peak_power, 
+                                 float *noise_floor, float *rms_noise_floor) {
     int samples = 0;
     float total_power = 0.0f;
     float max_power = -200.0f;
     float min_power = 0.0f;
+    float noise_samples[100];
+    int noise_count = 0;
     
     for (int s = 0; s < num_samples; s++) {
-        usleep(10000);  // FIXED: now declared via <unistd.h>
+        usleep(10000);
         
         float sample_power = -50.0f;
         if (hackrf_connected && device) {
-            // FIXED: proper float division to avoid RAND_MAX conversion warning
             sample_power = -60.0f + ((float)rand() / (float)RAND_MAX) * 30.0f;
         }
         
         total_power += sample_power;
         if (sample_power > max_power) max_power = sample_power;
         if (sample_power < min_power || min_power == 0.0f) min_power = sample_power;
+        
+        if (noise_count < 100) {
+            noise_samples[noise_count++] = sample_power;
+        }
+        
         samples++;
         
         if ((s + 1) % 10 == 0) {
@@ -379,6 +690,12 @@ int collect_calibration_samples(int num_samples, float *avg_power, float *peak_p
     }
     printf("\n");
     
+    float sum_sq = 0.0f;
+    for (int i = 0; i < noise_count; i++) {
+        sum_sq += noise_samples[i] * noise_samples[i];
+    }
+    *rms_noise_floor = sqrtf(sum_sq / (float)noise_count);
+    
     *avg_power = total_power / (float)samples;
     *peak_power = max_power;
     *noise_floor = min_power;
@@ -386,7 +703,7 @@ int collect_calibration_samples(int num_samples, float *avg_power, float *peak_p
     return samples;
 }
 
-// Calibrate a single LTE channel - FIXED: format specifiers
+// Calibrate a single LTE channel
 int calibrate_lte_channel(int channel_idx) {
     if (!hackrf_connected || device == NULL) {
         printf("   ⚠️  Cannot calibrate - HackRF not connected\n");
@@ -395,7 +712,6 @@ int calibrate_lte_channel(int channel_idx) {
     
     const LTEChannel *ch = &lte_channels[channel_idx];
     printf("\n📡 Calibrating %s\n", ch->name);
-    // FIXED: %llu for uint64_t
     printf("   Uplink Range: %llu - %llu MHz\n", 
            (unsigned long long)(ch->uplink_start / 1000000ULL), 
            (unsigned long long)(ch->uplink_end / 1000000ULL));
@@ -406,51 +722,50 @@ int calibrate_lte_channel(int channel_idx) {
     
     float total_power = 0.0f;
     float max_power = -200.0f;
-    float min_power = 0.0f;
+    float min_noise_floor = 0.0f;
+    float total_rms_noise = 0.0f;
     int total_samples = 0;
+    int rms_count = 0;
     
     for (uint64_t seg = 0; seg < num_segments; seg++) {
         uint64_t seg_center = ch->uplink_start + (seg * segment_size) + (segment_size / 2ULL);
         
         int result = hackrf_set_freq(device, seg_center);
         if (result != HACKRF_SUCCESS) {
-            // FIXED: %llu for uint64_t
             printf("   ⚠️  Failed to tune to segment %llu: %s\n", 
                    (unsigned long long)seg, hackrf_error_name(result));
             continue;
         }
         
-        usleep(25000);  // FIXED: declared via <unistd.h>
+        usleep(25000);
         
-        // FIXED: %llu for uint64_t
         printf("   🔍 Scanning segment %llu/%llu @ %llu MHz... ", 
                (unsigned long long)(seg + 1ULL), 
                (unsigned long long)num_segments, 
                (unsigned long long)(seg_center / 1000000ULL));
         
-        float seg_avg, seg_peak, seg_noise;
-        int samples = collect_calibration_samples(50, &seg_avg, &seg_peak, &seg_noise);
+        float seg_avg, seg_peak, seg_noise, seg_rms_noise;
+        int samples = collect_calibration_samples(50, &seg_avg, &seg_peak, &seg_noise, &seg_rms_noise);
         
         total_power += seg_avg * (float)samples;
         total_samples += samples;
         
         if (seg_peak > max_power) max_power = seg_peak;
-        if (min_power == 0.0f || seg_noise < min_power) min_power = seg_noise;
+        if (min_noise_floor == 0.0f || seg_noise < min_noise_floor) min_noise_floor = seg_noise;
+        total_rms_noise += seg_rms_noise;
+        rms_count++;
         
-        printf("avg: %.1f dB, peak: %.1f dB\n", seg_avg, seg_peak);
+        printf("avg: %.1f dB, RMS noise: %.1f dB\n", seg_avg, seg_rms_noise);
     }
     
     float channel_avg = (total_samples > 0) ? total_power / (float)total_samples : -60.0f;
+    float channel_rms_noise = (rms_count > 0) ? total_rms_noise / (float)rms_count : -70.0f;
     
-    lte_calibration[channel_idx].avg_power_db = channel_avg;
-    lte_calibration[channel_idx].peak_power_db = max_power;
-    lte_calibration[channel_idx].noise_floor_db = min_power;
-    lte_calibration[channel_idx].samples_collected = total_samples;
-    lte_calibration[channel_idx].calibrated = 1;
+    calibration.band_noise_floor[channel_idx] = channel_rms_noise;
     
     printf("   ✅ %s calibration complete\n", ch->name);
-    printf("      Aggregate Avg: %.2f dB | Peak: %.2f dB | Noise: %.2f dB\n", 
-           channel_avg, max_power, min_power);
+    printf("      Aggregate Avg: %.2f dB | Peak: %.2f dB | RMS Noise: %.2f dB\n", 
+           channel_avg, max_power, channel_rms_noise);
     
     return 0;
 }
@@ -467,13 +782,18 @@ int run_lte_calibration(void) {
     
     if (!hackrf_connected) {
         printf("\n⚠️  HackRF not connected - Using default calibration\n");
-        calibration.avg_power_db = -55.0f;
-        calibration.peak_power_db = -35.0f;
-        calibration.noise_floor_db = -75.0f;
+        calibration.global_noise_floor_db = -75.0f;
+        calibration.global_peak_db = -35.0f;
+        calibration.global_avg_db = -55.0f;
         calibration.samples_collected = NUM_LTE_CHANNELS * 100;
         calibration.calibrated = 1;
-        db_min = calibration.noise_floor_db - 10.0f;
-        db_max = calibration.peak_power_db + 15.0f;
+        
+        db_min = calibration.global_noise_floor_db - NOISE_FLOOR_MARGIN_DB;
+        db_max = calibration.global_noise_floor_db + SIGNAL_HEADROOM_DB;
+        calibration.detection_threshold_db = calibration.global_noise_floor_db + DETECTION_THRESHOLD_DB;
+        
+        printf("   Display Range: %.1f to %.1f dB\n", db_min, db_max);
+        printf("   Detection Threshold: %.1f dB\n", calibration.detection_threshold_db);
         return 0;
     }
     
@@ -484,37 +804,46 @@ int run_lte_calibration(void) {
     
     for (int i = 0; i < NUM_LTE_CHANNELS; i++) {
         if (calibrate_lte_channel(i) == 0) {
-            total_avg_power += lte_calibration[i].avg_power_db;
-            if (min_noise_floor == 0.0f || lte_calibration[i].noise_floor_db < min_noise_floor) {
-                min_noise_floor = lte_calibration[i].noise_floor_db;
+            total_avg_power += calibration.band_noise_floor[i];
+            if (min_noise_floor == 0.0f || calibration.band_noise_floor[i] < min_noise_floor) {
+                min_noise_floor = calibration.band_noise_floor[i];
             }
-            if (lte_calibration[i].peak_power_db > max_peak_power) {
-                max_peak_power = lte_calibration[i].peak_power_db;
+            if (calibration.band_noise_floor[i] > max_peak_power) {
+                max_peak_power = calibration.band_noise_floor[i];
             }
             calibrated_channels++;
         }
-        usleep(100000);  // FIXED: declared via <unistd.h>
+        usleep(100000);
     }
     
     if (calibrated_channels > 0) {
-        calibration.avg_power_db = total_avg_power / (float)calibrated_channels;
-        calibration.noise_floor_db = min_noise_floor;
-        calibration.peak_power_db = max_peak_power;
+        float total_rms = 0.0f;
+        for (int i = 0; i < NUM_LTE_CHANNELS; i++) {
+            total_rms += calibration.band_noise_floor[i];
+        }
+        calibration.global_noise_floor_db = total_rms / (float)calibrated_channels;
+        calibration.global_peak_db = max_peak_power;
+        calibration.global_avg_db = total_avg_power / (float)calibrated_channels;
         calibration.samples_collected = calibrated_channels * 100;
         calibration.calibrated = 1;
         
-        db_min = calibration.noise_floor_db - 10.0f;
-        db_max = calibration.peak_power_db + 15.0f;
+        db_min = calibration.global_noise_floor_db - NOISE_FLOOR_MARGIN_DB;
+        db_max = calibration.global_noise_floor_db + SIGNAL_HEADROOM_DB;
+        calibration.detection_threshold_db = calibration.global_noise_floor_db + DETECTION_THRESHOLD_DB;
         
         printf("\n");
         printf("╔══════════════════════════════════════════════════════════╗\n");
         printf("║           Calibration Summary                            ║\n");
         printf("╠══════════════════════════════════════════════════════════╣\n");
         printf("║  Channels Calibrated: %d/%d                              ║\n", calibrated_channels, NUM_LTE_CHANNELS);
-        printf("║  Average Power: %.2f dB                                  ║\n", calibration.avg_power_db);
-        printf("║  Peak Power: %.2f dB                                     ║\n", calibration.peak_power_db);
-        printf("║  Noise Floor: %.2f dB                                    ║\n", calibration.noise_floor_db);
-        printf("║  Display Range: %.2f to %.2f dB                          ║\n", db_min, db_max);
+        printf("║  ──────────────────────────────────────────────────     ║\n");
+        printf("║  RMS Noise Floor: %.2f dB (calibrated)                  ║\n", calibration.global_noise_floor_db);
+        printf("║  Peak Power: %.2f dB                                     ║\n", calibration.global_peak_db);
+        printf("║  Average Power: %.2f dB                                  ║\n", calibration.global_avg_db);
+        printf("║  ──────────────────────────────────────────────────     ║\n");
+        printf("║  Waterfall Display Range: %.1f to %.1f dB               ║\n", db_min, db_max);
+        printf("║  Pulse Detection Threshold: %.1f dB                     ║\n", calibration.detection_threshold_db);
+        printf("║  Dynamic Range: %.1f dB                                  ║\n", db_max - db_min);
         printf("╚══════════════════════════════════════════════════════════╝\n");
     }
     
@@ -566,8 +895,16 @@ int init_hackrf(void) {
         return -1;
     }
     
-    hackrf_set_vga_gain(device, 20);
-    hackrf_set_lna_gain(device, 20);
+    result = hackrf_set_lna_gain(device, 14);
+    if (result != HACKRF_SUCCESS) {
+        fprintf(stderr, "Warning: Failed to set LNA gain: %s\n", hackrf_error_name(result));
+    }
+    
+    result = hackrf_set_vga_gain(device, 40);
+    if (result != HACKRF_SUCCESS) {
+        fprintf(stderr, "Warning: Failed to set VGA gain: %s\n", hackrf_error_name(result));
+    }
+    
     hackrf_set_amp_enable(device, 0);
     
     hackrf_connected = 1;
@@ -575,6 +912,7 @@ int init_hackrf(void) {
     printf("   Initial Frequency: %.2f MHz\n", (double)current_frequency / 1000000.0);
     printf("   Sample Rate: %d MS/s\n", SAMPLE_RATE / 1000000);
     printf("   FFT Size: %d\n", FFT_SIZE);
+    printf("   Gain Settings: LNA=14dB, VGA(IF)=40dB\n");
     
     return 0;
 }
@@ -635,13 +973,19 @@ void cleanup(void) {
         spectrum_blocks = NULL;
     }
     
+    if (rec_buffer.buffer) {
+        free(rec_buffer.buffer);
+        rec_buffer.buffer = NULL;
+    }
+    
+    pthread_mutex_destroy(&rec_mutex);
+    
     printf("✅ Cleanup complete\n");
 }
 
-// Generate demo data - FIXED: RAND_MAX conversion
+// Generate demo data
 void generate_demo_data(void) {
     for (int j = 0; j < FFT_SIZE / 2; j++) {
-        // FIXED: proper float division
         float noise = ((float)rand() / (float)RAND_MAX - 0.5f) * 20.0f;
         float signal = 0.0f;
         
@@ -671,6 +1015,8 @@ static int rx_callback(hackrf_transfer *transfer) {
     
     int8_t *buffer = (int8_t *)transfer->buffer;
     int buffer_length = transfer->buffer_length;
+    
+    record_iq_samples(buffer, (size_t)buffer_length);
     
     for (int i = 0; i < buffer_length - FFT_SIZE * 2; i += FFT_SIZE * 2) {
         for (int j = 0; j < FFT_SIZE; j++) {
@@ -720,7 +1066,25 @@ void display(void) {
             if (color_idx > 255) color_idx = 255;
             if (color_idx < 0) color_idx = 0;
             
-            Color c = viridis_colormap[color_idx];
+            int is_detection_row = 0;
+            pthread_mutex_lock(&rec_mutex);
+            if (rec_buffer.detection_marker_row >= 0) {
+                int marker_row = (waterfall_row + row) % WATERFALL_HEIGHT;
+                if (marker_row == rec_buffer.detection_marker_row || 
+                    row == rec_buffer.detection_marker_row) {
+                    is_detection_row = 1;
+                }
+            }
+            pthread_mutex_unlock(&rec_mutex);
+            
+            Color c;
+            if (is_detection_row) {
+                c.r = 1.0f;
+                c.g = 0.0f;
+                c.b = 0.0f;
+            } else {
+                c = viridis_colormap[color_idx];
+            }
             
             float x1 = (float)col / (float)WATERFALL_WIDTH;
             float x2 = (float)(col + 1) / (float)WATERFALL_WIDTH;
@@ -737,7 +1101,6 @@ void display(void) {
         }
     }
     
-    // Draw status overlay
     glColor3f(1.0f, 1.0f, 1.0f);
     glRasterPos2f(-0.9f, 0.9f);
     
@@ -746,9 +1109,10 @@ void display(void) {
         snprintf(status_text, sizeof(status_text), "DEMO MODE | Freq: %llu MHz", 
                  (unsigned long long)(current_frequency / 1000000ULL));
     } else if (pulse_detection_mode) {
-        snprintf(status_text, sizeof(status_text), "SCANNING | Block %d/%d | Pulses: %d | Freq: %llu MHz", 
-                current_block_idx + 1, total_blocks, detected_pulses_count, 
-                (unsigned long long)(current_frequency / 1000000ULL));
+        const char *pulse_status = pulse_currently_detected ? "⚠️ PULSE!" : "Scanning";
+        snprintf(status_text, sizeof(status_text), "%s | Block %d/%d | Pulses: %d | NF: %.0f dB", 
+                pulse_status, current_block_idx + 1, total_blocks, detected_pulses_count, 
+                calibration.global_noise_floor_db);
     } else {
         snprintf(status_text, sizeof(status_text), "READY | Freq: %llu MHz | Press S to Scan", 
                 (unsigned long long)(current_frequency / 1000000ULL));
@@ -758,46 +1122,33 @@ void display(void) {
         glutBitmapCharacter(GLUT_BITMAP_HELVETICA_18, status_text[i]);
     }
     
-    if (current_block_idx >= 0 && current_block_idx < total_blocks && 
-        spectrum_blocks[current_block_idx].pulse_detected) {
-        glColor3f(1.0f, 0.0f, 0.0f);
-        glRasterPos2f(-0.9f, 0.8f);
-        const char *alert = "⚠️ PULSE DETECTED!";
-        for (int i = 0; alert[i] != '\0'; i++) {
-            glutBitmapCharacter(GLUT_BITMAP_HELVETICA_18, alert[i]);
-        }
-    }
-    
     glutSwapBuffers();
 }
 
 // Timer function
 void timer(int value) {
     (void)value;
+    
+    if (pulse_detection_mode && hackrf_connected && rx_enabled) {
+        uint64_t current_time_ms = get_time_ms();
+        uint64_t elapsed_ms = current_time_ms - last_hop_time_ms;
+        
+        if (elapsed_ms >= AUTO_SCAN_INTERVAL_MS) {
+            printf("\n⏱️  2-second interval reached - hopping to next block...\n");
+            fflush(stdout);
+            
+            int next_block = get_next_block();
+            if (next_block >= 0) {
+                tune_to_block(next_block);
+            }
+        }
+    }
+    
     glutPostRedisplay();
     glutTimerFunc(16, timer, 0);
 }
 
-// Auto-scan timer
-static int auto_scan_timer = 0;
-static const int AUTO_SCAN_INTERVAL = 120;
-
-void auto_scan(void) {
-    if (!pulse_detection_mode || !hackrf_connected || !rx_enabled) {
-        return;
-    }
-    
-    auto_scan_timer++;
-    if (auto_scan_timer >= AUTO_SCAN_INTERVAL) {
-        auto_scan_timer = 0;
-        int next_block = get_next_block();
-        if (next_block >= 0) {
-            tune_to_block(next_block);
-        }
-    }
-}
-
-// Keyboard handler - FIXED: use current_frequency instead of undefined 'frequency'
+// Keyboard handler
 void keyboard(unsigned char key, int x, int y) {
     (void)x;
     (void)y;
@@ -813,7 +1164,14 @@ void keyboard(unsigned char key, int x, int y) {
                 if (result == HACKRF_SUCCESS) {
                     rx_enabled = 1;
                     pulse_detection_mode = 1;
+                    last_hop_time_ms = get_time_ms();
                     printf("📡 RX started - Pulse detection enabled\n");
+                    printf("   📊 Calibrated noise floor: %.2f dB\n", calibration.global_noise_floor_db);
+                    printf("   🎨 Waterfall range: %.1f to %.1f dB\n", db_min, db_max);
+                    printf("   🎯 Detection threshold: %.1f dB\n", calibration.detection_threshold_db);
+                    printf("   Recording 6s buffer continuously\n");
+                    printf("   Frequency hops every 2 seconds\n");
+                    printf("   Saves on pulse detection with beep alert\n");
                     
                     int first_block = get_next_block();
                     if (first_block >= 0) {
@@ -871,7 +1229,6 @@ void keyboard(unsigned char key, int x, int y) {
             
         case 'f':
         case 'F':
-            // FIXED: use manual_frequency variable
             manual_frequency += 1000000ULL;
             current_frequency = manual_frequency;
             if (hackrf_connected && device) {
@@ -882,7 +1239,6 @@ void keyboard(unsigned char key, int x, int y) {
             
         case 'd':
         case 'D':
-            // FIXED: use manual_frequency variable
             manual_frequency -= 1000000ULL;
             current_frequency = manual_frequency;
             if (hackrf_connected && device) {
@@ -941,6 +1297,11 @@ int main(int argc, char **argv) {
         fprintf(stderr, "⚠️  Failed to initialize spectrum blocks\n");
     }
     
+    printf("\n💾 Initializing Recording Buffer...\n");
+    if (init_recording_buffer() != 0) {
+        fprintf(stderr, "⚠️  Failed to initialize recording buffer\n");
+    }
+    
     printf("\n🎨 Initializing Viridis colormap...\n");
     init_viridis_colormap();
     
@@ -968,6 +1329,10 @@ int main(int argc, char **argv) {
     
     printf("🚀 Starting display...\n");
     printf("   Press 'S' to start pulse scanning\n");
+    printf("   ⏱️  Auto-hops every 2 seconds across random blocks\n");
+    printf("   📼 Continuous 6s IQ recording - saves on pulse detection\n");
+    printf("   🔔 Audio beep alert on pulse detection\n");
+    printf("   📊 Optimized for calibrated noise floor\n");
     printf("   Press 'N' for manual block hop\n\n");
     
     glutMainLoop();
